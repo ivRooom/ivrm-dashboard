@@ -83,7 +83,8 @@ $$;
 -- suites above, so recover every other active signal too): the
 -- inventory signal recovers.
 update public.notification_signal_state
-set active = false, recovered_at = '2026-11-20 00:00:00+09'::timestamptz
+set active = false,
+    recovered_at = greatest('2026-11-20 00:00:00+09'::timestamptz, opened_at)
 where active and signal_key <> 'cloud:signal-inventory:weekly';
 
 do $$
