@@ -89,6 +89,12 @@ export const consoleNavigationItems: readonly ConsoleNavigationItem[] = [
     description: "複数クラウドと公開サービスの継続監視",
   },
   {
+    href: "/ci",
+    label: "CI / デプロイ",
+    group: "infrastructure",
+    description: "GitHub Actionsの実行中・待機・直近の失敗",
+  },
+  {
     href: "/capacity",
     label: "キャパシティ",
     group: "infrastructure",
