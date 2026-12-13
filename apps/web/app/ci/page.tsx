@@ -9,8 +9,10 @@ import {
   StatusBadge,
   TableShell,
 } from "../../components/console-ui";
-import { getCiOverview } from "../../lib/github-actions";
+import { getCiFleetView } from "../../lib/ci-fleet";
+import { getCiOverview, getCiRunners } from "../../lib/github-actions";
 import type { CiWorkflowRun } from "../../lib/github-actions-core";
+import type { CiRunner } from "../../lib/github-runners-core";
 import styles from "./ci.module.css";
 
 export const dynamic = "force-dynamic";
@@ -153,6 +155,62 @@ function RecentFailuresTable({ runs }: { runs: CiWorkflowRun[] }) {
   );
 }
 
+function formatAgeSeconds(seconds: number | null): string {
+  if (seconds === null) return "—";
+  if (seconds < 60) return `${seconds}秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}分`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}時間${minutes % 60}分`;
+  return `${Math.floor(hours / 24)}日${hours % 24}時間`;
+}
+
+function HomePcRunnersTable({ runners }: { runners: CiRunner[] }) {
+  if (runners.length === 0) {
+    return (
+      <StatePanel title="自宅PC ランナーは検出されませんでした">
+        ラベル home-pc のランナーは対象 repo に登録されていません。
+      </StatePanel>
+    );
+  }
+  return (
+    <TableShell label="自宅PC ランナー一覧">
+      <table className={styles.table}>
+        <thead>
+          <tr>
+            <th>ランナー</th>
+            <th>Repo</th>
+            <th>状態</th>
+            <th>ジョブ</th>
+            <th>OS</th>
+          </tr>
+        </thead>
+        <tbody>
+          {runners.map((runner) => (
+            <tr key={`${runner.repo}#${runner.id}`}>
+              <td>
+                <span className={styles.primaryCell}>
+                  <strong>{runner.name}</strong>
+                </span>
+              </td>
+              <td>
+                <code className={styles.repoCode}>{runner.repo}</code>
+              </td>
+              <td>
+                <StatusBadge tone={runner.status === "online" ? "success" : "danger"}>
+                  {runner.status}
+                </StatusBadge>
+              </td>
+              <td>{runner.busy ? <StatusBadge tone="info">実行中</StatusBadge> : "—"}</td>
+              <td className={styles.meta}>{runner.os}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </TableShell>
+  );
+}
+
 export default async function CiPage() {
   let overview = null;
   let loadError = false;
@@ -162,6 +220,22 @@ export default async function CiPage() {
     loadError = true;
     console.error("CI Overviewの取得に失敗しました", error);
   }
+
+  let runnersOverview = null;
+  try {
+    runnersOverview = await getCiRunners();
+  } catch (error) {
+    console.error("CI runnersの取得に失敗しました", error);
+  }
+  const fleetView = await getCiFleetView();
+  const homePcOnline =
+    runnersOverview?.state === "ok"
+      ? runnersOverview.runners.filter((runner) => runner.status === "online").length
+      : 0;
+  const homePcBusy =
+    runnersOverview?.state === "ok"
+      ? runnersOverview.runners.filter((runner) => runner.busy).length
+      : 0;
 
   const now = Date.now();
   const runningCount =
@@ -256,11 +330,83 @@ export default async function CiPage() {
 
             <p className={styles.note}>
               サーバー側で60秒キャッシュしながら GitHub Actions API
-              をポーリングしています。ランナーの状態とデプロイ列車の着地確認は後続スライス（S2 /
-              S3）で追加します。
+              をポーリングしています。デプロイ列車の着地確認は後続スライス（S3）で追加します。
             </p>
           </>
         )}
+
+        <section className={styles.section} id="runners">
+          <SectionHeader
+            title="ランナー（自宅PC）"
+            description="ラベル home-pc の常駐ランナーを GitHub runners API から repo 横断で取得します。"
+          />
+          {runnersOverview === null ? (
+            <StatePanel title="ランナー情報を取得できませんでした" variant="error">
+              Console サーバー側の処理でエラーが発生しました。時間をおいて再読み込みしてください。
+            </StatePanel>
+          ) : runnersOverview.state === "not_configured" ? (
+            <p className={styles.note}>
+              GitHub App が未設定のため、自宅PC ランナーを表示できません。
+            </p>
+          ) : runnersOverview.state === "error" ? (
+            <StatePanel title="ランナー情報の取得に失敗しました" variant="error">
+              {runnersOverview.message}
+            </StatePanel>
+          ) : (
+            <>
+              <p className={styles.note}>
+                自宅PC ランナー {runnersOverview.runners.length}台（online {homePcOnline} /
+                offline {runnersOverview.runners.length - homePcOnline} / 実行中 {homePcBusy}）
+              </p>
+              {runnersOverview.repoErrors.length > 0 ? (
+                <StatePanel title="一部の repo を取得できませんでした" variant="warning">
+                  {runnersOverview.repoErrors.map((item) => item.repo).join(", ")}
+                  は取得失敗のため表示から除外しています。他 repo の表示は継続しています。
+                </StatePanel>
+              ) : null}
+              <HomePcRunnersTable runners={runnersOverview.runners} />
+            </>
+          )}
+        </section>
+
+        <section className={styles.section} id="fleet">
+          <SectionHeader
+            title="ランナー（AWS fleet）"
+            description="github-aws-runners のキュー滞留と起動台数です。app-01 のコレクタが送信し、5分以上受信がなければ不明と表示します。"
+          />
+          {fleetView.state === "unknown" ? (
+            <StatePanel title="AWS fleet の状態は不明です">
+              コレクタからの受信が5分以上ないため、最後の正常状態は表示しません。コレクタの稼働状況を確認してください。
+            </StatePanel>
+          ) : (
+            <MetricGrid label="AWS fleet summary">
+              <MetricCard
+                label="キュー滞留"
+                value={fleetView.snapshot.buildQueueMessages}
+                tone={fleetView.snapshot.buildQueueMessages > 0 ? "warning" : "success"}
+                detail={`最古の待ち時間 ${formatAgeSeconds(fleetView.snapshot.buildQueueOldestAgeSeconds)}`}
+              />
+              <MetricCard
+                label="DLQ"
+                value={fleetView.snapshot.dlqMessages}
+                tone={fleetView.snapshot.dlqMessages > 0 ? "danger" : "success"}
+                detail="dead letter queue"
+              />
+              <MetricCard
+                label="起動中インスタンス"
+                value={fleetView.snapshot.runningInstances}
+                tone="neutral"
+                detail="running / pending"
+              />
+              <MetricCard
+                label="最終受信"
+                value={formatDateTime(fleetView.snapshot.receivedAt)}
+                tone="neutral"
+                detail={`送信 ${formatDateTime(fleetView.snapshot.sentAt)}`}
+              />
+            </MetricGrid>
+          )}
+        </section>
       </section>
     </>
   );
