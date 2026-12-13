@@ -12,6 +12,11 @@ import {
   CI_FALLBACK_REPOS,
   type CiWorkflowRun,
 } from "./github-actions-core";
+import {
+  parseRepoRunners,
+  selectHomePcRunners,
+  type CiRunner,
+} from "./github-runners-core";
 
 const GITHUB_API_BASE = "https://api.github.com";
 const GITHUB_ORG = "ivRooom";
@@ -20,6 +25,17 @@ const OVERVIEW_CACHE_MS = 60_000;
 const TOKEN_REFRESH_MARGIN_MS = 60_000;
 
 export type CiRepoError = { repo: string; reason: string };
+
+export type CiRunnersOverview =
+  | { state: "not_configured"; generatedAt: string }
+  | { state: "error"; generatedAt: string; message: string }
+  | {
+      state: "ok";
+      generatedAt: string;
+      reposChecked: number;
+      runners: CiRunner[];
+      repoErrors: CiRepoError[];
+    };
 
 export type CiOverview =
   | { state: "not_configured"; generatedAt: string }
@@ -185,6 +201,17 @@ export async function getCiOverview(): Promise<CiOverview> {
   return value;
 }
 
+async function resolveCiRepos(token: string): Promise<string[]> {
+  try {
+    const repos = await listInstallationRepos(token);
+    if (repos.length === 0) throw new Error("github_repositories_empty");
+    return repos;
+  } catch (error) {
+    console.error("CI可視化 repo一覧の取得に失敗したためフォールバックします", error);
+    return [...CI_FALLBACK_REPOS];
+  }
+}
+
 async function loadOverview(): Promise<CiOverview> {
   const generatedAt = new Date().toISOString();
   const config = loadConfig();
@@ -202,14 +229,7 @@ async function loadOverview(): Promise<CiOverview> {
     };
   }
 
-  let repos: string[];
-  try {
-    repos = await listInstallationRepos(token);
-    if (repos.length === 0) throw new Error("github_repositories_empty");
-  } catch (error) {
-    console.error("CI可視化 repo一覧の取得に失敗したためフォールバックします", error);
-    repos = [...CI_FALLBACK_REPOS];
-  }
+  const repos = await resolveCiRepos(token);
 
   const results = await Promise.all(
     repos.map(async (repo) => {
@@ -246,6 +266,84 @@ async function loadOverview(): Promise<CiOverview> {
     reposChecked: repos.length - repoErrors.length,
     activeRuns: selectActiveRuns(allRuns),
     recentFailures: selectRecentFailures(allRuns),
+    repoErrors,
+  };
+}
+
+async function fetchRepoRunners(token: string, repo: string): Promise<CiRunner[]> {
+  const encoded = encodeURIComponent(repo);
+  const payload = await githubFetch(
+    `/repos/${GITHUB_ORG}/${encoded}/actions/runners?per_page=100`,
+    token,
+  );
+  return parseRepoRunners(payload, repo);
+}
+
+let runnersCache: { expiresAtMs: number; value: CiRunnersOverview } | null = null;
+
+export async function getCiRunners(): Promise<CiRunnersOverview> {
+  if (runnersCache && runnersCache.expiresAtMs > Date.now()) {
+    return runnersCache.value;
+  }
+  const value = await loadRunners();
+  const ttl = value.state === "ok" ? OVERVIEW_CACHE_MS : 15_000;
+  runnersCache = { expiresAtMs: Date.now() + ttl, value };
+  return value;
+}
+
+async function loadRunners(): Promise<CiRunnersOverview> {
+  const generatedAt = new Date().toISOString();
+  const config = loadConfig();
+  if (!config) return { state: "not_configured", generatedAt };
+
+  let token: string;
+  try {
+    token = await getInstallationToken(config);
+  } catch (error) {
+    console.error("CI可視化 GitHub App認証に失敗しました", error);
+    return {
+      state: "error",
+      generatedAt,
+      message: "GitHub App の認証に失敗しました。App の登録状態と秘密鍵を確認してください。",
+    };
+  }
+
+  const repos = await resolveCiRepos(token);
+
+  const results = await Promise.all(
+    repos.map(async (repo) => {
+      try {
+        return { repo, runners: await fetchRepoRunners(token, repo) };
+      } catch (error) {
+        console.error(`CI可視化 ${repo} のrunner取得に失敗しました`, error);
+        return { repo, runners: null };
+      }
+    }),
+  );
+
+  const allRunners: CiRunner[] = [];
+  const repoErrors: CiRepoError[] = [];
+  for (const result of results) {
+    if (result.runners === null) {
+      repoErrors.push({ repo: result.repo, reason: "取得失敗" });
+    } else {
+      allRunners.push(...result.runners);
+    }
+  }
+
+  if (repoErrors.length === repos.length) {
+    return {
+      state: "error",
+      generatedAt,
+      message: "全 repo のランナー情報を取得できませんでした。",
+    };
+  }
+
+  return {
+    state: "ok",
+    generatedAt,
+    reposChecked: repos.length - repoErrors.length,
+    runners: selectHomePcRunners(allRunners),
     repoErrors,
   };
 }
