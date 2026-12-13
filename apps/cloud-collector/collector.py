@@ -121,6 +121,20 @@ def oci_check(target):
                  ("RUNNING",), ("STARTING", "PROVISIONING"))
 
 
+def provider_stoppage_reason(status, body):
+    # provider の使用量超過による停止だけを汎用障害と区別する。
+    # body は判定にのみ使い、保持・送信しない (request_id 等の識別子を含めない)。
+    if status == 402 and b"DEPLOYMENT_DISABLED" in body:
+        return "provider_usage_exceeded"
+    try:
+        parsed = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if isinstance(parsed, dict) and parsed.get("error") == "usage_exceeded":
+        return "provider_usage_exceeded"
+    return None
+
+
 def http_check(target, allowed_hosts):
     url = urllib.parse.urlsplit(target["url"])
     if url.scheme != "https" or url.username or url.password or url.port not in (None, 443) or url.hostname not in allowed_hosts or url.fragment:
@@ -132,8 +146,12 @@ def http_check(target, allowed_hosts):
         response = urllib.request.build_opener(NoRedirect()).open(
             urllib.request.Request(target["url"], headers={"User-Agent": "Mozilla/5.0 (compatible; IVRMCloudMonitor/1)"}), timeout=10)
     except urllib.error.HTTPError as error:
+        try:
+            body = error.read(4097)[:4096]
+        except Exception:
+            body = b""
         error.close()
-        return "outage", "unexpected_state"
+        return "outage", provider_stoppage_reason(error.code, body) or "unexpected_state"
     with response:
         return state(response.status, (200,))
 

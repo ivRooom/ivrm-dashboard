@@ -84,6 +84,22 @@ class CollectorTest(unittest.TestCase):
             with self.assertRaises(collector.CollectionError):
                 collector.http_check({"url": "https://example.com"}, ["example.com"])
 
+    def test_http_provider_stoppage_signatures_get_their_own_reason(self):
+        target = {"url": "https://example.com"}
+        cases = [
+            (503, b'{"error":"usage_exceeded","message":"Usage exceeded","request_id":"req-1"}', "provider_usage_exceeded"),
+            (402, b'{"error":{"code":"DEPLOYMENT_DISABLED","message":"disabled"}}', "provider_usage_exceeded"),
+            (503, b'{"error":"temporarily_unavailable"}', "unexpected_state"),
+            (500, b"internal error", "unexpected_state"),
+        ]
+        for code, body, expected in cases:
+            error = urllib.error.HTTPError(target["url"], code, "err", {}, io.BytesIO(body))
+            opener = MagicMock()
+            opener.open.side_effect = error
+            with patch.object(collector.socket, "getaddrinfo", return_value=[(None, None, None, None, ("93.184.216.34", 443))]), \
+                 patch.object(collector.urllib.request, "build_opener", return_value=opener):
+                self.assertEqual(collector.http_check(target, ["example.com"]), ("outage", expected))
+
     def test_one_provider_failure_does_not_drop_other_results_or_leak_secrets(self):
         with patch.object(collector, "check", side_effect=[RuntimeError("sk-secret"), ("operational", "ok")]):
             result = collector.collect({"targets": [{"id": "a"}, {"id": "b"}]})

@@ -7,6 +7,12 @@ const parse = value => parseCloudEnvelope(new TextEncoder().encode(JSON.stringif
 test("accepts a bounded observation without arbitrary provider text", () => {
   assert.equal(parse(envelope()).results[0].id, "aws-app");
 });
+test("accepts the provider usage-exceeded reason for an outage", () => {
+  const value = envelope();
+  value.results[0].status = "outage";
+  value.results[0].reasonCode = "provider_usage_exceeded";
+  assert.equal(parse(value).results[0].reasonCode, "provider_usage_exceeded");
+});
 test("rejects cross-protocol payloads, duplicate targets, extra data and false health", () => {
   for (const mutate of [
     x => x.kind = "heartbeat", x => x.results.push(x.results[0]),
