@@ -1,6 +1,9 @@
 import datetime as dt
 import hashlib
 import hmac
+import json
+import os
+import tempfile
 import unittest
 
 import collector
@@ -77,27 +80,86 @@ class PayloadTest(unittest.TestCase):
         self.assertEqual(len(hashlib.sha256(body).hexdigest()), 64)
 
 
-class DeployImageShaTest(unittest.TestCase):
+class DeploySnapshotTest(unittest.TestCase):
     SHA = "0123456789abcdef0123456789abcdef01234567"
+    NOW = dt.datetime(2026, 12, 15, 0, 30, 0, tzinfo=dt.timezone.utc)
 
-    def test_extracts_sha_tag_from_ecr_reference(self):
-        ref = f"911291529944.dkr.ecr.ap-northeast-1.amazonaws.com/ivrm/api:{self.SHA}"
-        self.assertEqual(collector.extract_image_sha(ref), self.SHA)
+    def write_snapshot(self, directory, generated_at, services):
+        path = os.path.join(directory, "images.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"generatedAt": generated_at, "services": services}, handle)
+        return path
 
-    def test_extracts_sha_tag_with_registry_port(self):
-        self.assertEqual(collector.extract_image_sha(f"localhost:5000/ivrm/api:{self.SHA}"), self.SHA)
+    def iso(self, moment):
+        return moment.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
 
-    def test_non_sha_forms_are_unknown(self):
-        for ref in (
-            "ivrm/api:latest",
-            "ivrm/api",
-            f"ivrm/api@{self.SHA}",
-            f"ivrm/api:sha256:{self.SHA}",
-            "ivrm/api:0123456789ABCDEF0123456789ABCDEF01234567",
-            "",
-            None,
-        ):
-            self.assertIsNone(collector.extract_image_sha(ref), ref)
+    def test_fresh_snapshot_builds_deploy_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_snapshot(
+                directory,
+                self.iso(self.NOW - dt.timedelta(seconds=30)),
+                {"api": self.SHA, "release": None, "auth": None},
+            )
+            payload = collector.collect_deploy(
+                {"IVRM_CI_DEPLOY_SNAPSHOT_FILE": path}, self.NOW
+            )
+        self.assertEqual(payload["kind"], "ci-deploy-v1")
+        by_service = {entry["service"]: entry["imageSha"] for entry in payload["services"]}
+        self.assertEqual(by_service["api"], self.SHA)
+        # digest 参照のサービスは null のまま (表示は「不明」)。
+        self.assertIsNone(by_service["release"])
+        self.assertIsNone(by_service["auth"])
+        # スナップショットに無いサービスも null で全件そろう。
+        self.assertIsNone(by_service["admin"])
+        self.assertEqual(len(payload["services"]), 8)
+
+    def test_missing_snapshot_skips_deploy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = os.path.join(directory, "images.json")
+            with self.assertRaises(collector.CollectionError):
+                collector.collect_deploy({"IVRM_CI_DEPLOY_SNAPSHOT_FILE": missing}, self.NOW)
+
+    def test_stale_snapshot_skips_deploy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_snapshot(
+                directory,
+                self.iso(self.NOW - dt.timedelta(seconds=301)),
+                {"api": self.SHA},
+            )
+            with self.assertRaises(collector.CollectionError):
+                collector.collect_deploy({"IVRM_CI_DEPLOY_SNAPSHOT_FILE": path}, self.NOW)
+
+    def test_broken_snapshot_skips_deploy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "images.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("{not json")
+            with self.assertRaises(collector.CollectionError):
+                collector.collect_deploy({"IVRM_CI_DEPLOY_SNAPSHOT_FILE": path}, self.NOW)
+
+    def test_invalid_sha_value_skips_deploy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_snapshot(
+                directory,
+                self.iso(self.NOW),
+                {"api": "not-a-sha"},
+            )
+            with self.assertRaises(collector.CollectionError):
+                collector.collect_deploy({"IVRM_CI_DEPLOY_SNAPSHOT_FILE": path}, self.NOW)
+
+    def test_unknown_service_keys_are_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_snapshot(
+                directory,
+                self.iso(self.NOW),
+                {"api": self.SHA, "mystery": self.SHA},
+            )
+            payload = collector.collect_deploy(
+                {"IVRM_CI_DEPLOY_SNAPSHOT_FILE": path}, self.NOW
+            )
+        self.assertNotIn(
+            "mystery", [entry["service"] for entry in payload["services"]]
+        )
 
 
 class DeployPayloadTest(unittest.TestCase):
