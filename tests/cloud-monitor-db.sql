@@ -79,6 +79,11 @@ select 'cloud monitoring database contracts passed' as result;
 \i supabase/migrations/202611140004_heartbeat_thresholds.sql
 \i tests/notification-host-suppression-db.sql
 
+-- Issue #259: apply the provider usage reason migration and run its
+-- contracts in this same session.
+\i supabase/migrations/202612140001_cloud_provider_usage_reason.sql
+\i tests/cloud-provider-usage-db.sql
+
 -- Issue #235: backup-signal suppression during an ingest outage.
 \i supabase/migrations/202611140006_backup_signal_suppression.sql
 \i tests/notification-backup-suppression-db.sql

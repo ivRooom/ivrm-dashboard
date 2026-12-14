@@ -1,6 +1,6 @@
 export const CLOUD_STATUSES = ["operational", "degraded", "outage", "unknown", "error"] as const;
 export type CloudStatus = typeof CLOUD_STATUSES[number];
-const CODES = new Set(["ok", "not_configured", "auth_error", "forbidden", "timeout", "provider_error", "not_found", "unexpected_state", "dns_mismatch"]);
+const CODES = new Set(["ok", "not_configured", "auth_error", "forbidden", "timeout", "provider_error", "not_found", "unexpected_state", "dns_mismatch", "provider_usage_exceeded"]);
 export type CloudResult = { id: string; status: CloudStatus; reasonCode: string };
 export type CloudEnvelope = { kind: "cloud-monitor-v1"; serverId: string; observedAt: string; results: CloudResult[] };
 
