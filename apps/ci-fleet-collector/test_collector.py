@@ -77,5 +77,45 @@ class PayloadTest(unittest.TestCase):
         self.assertEqual(len(hashlib.sha256(body).hexdigest()), 64)
 
 
+class DeployImageShaTest(unittest.TestCase):
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    def test_extracts_sha_tag_from_ecr_reference(self):
+        ref = f"911291529944.dkr.ecr.ap-northeast-1.amazonaws.com/ivrm/api:{self.SHA}"
+        self.assertEqual(collector.extract_image_sha(ref), self.SHA)
+
+    def test_extracts_sha_tag_with_registry_port(self):
+        self.assertEqual(collector.extract_image_sha(f"localhost:5000/ivrm/api:{self.SHA}"), self.SHA)
+
+    def test_non_sha_forms_are_unknown(self):
+        for ref in (
+            "ivrm/api:latest",
+            "ivrm/api",
+            f"ivrm/api@{self.SHA}",
+            f"ivrm/api:sha256:{self.SHA}",
+            "ivrm/api:0123456789ABCDEF0123456789ABCDEF01234567",
+            "",
+            None,
+        ):
+            self.assertIsNone(collector.extract_image_sha(ref), ref)
+
+
+class DeployPayloadTest(unittest.TestCase):
+    def test_payload_lists_all_services_in_order(self):
+        now = dt.datetime(2026, 12, 14, 0, 0, 0, tzinfo=dt.timezone.utc)
+        sha = "a" * 40
+        payload = collector.build_deploy_payload({"api": sha}, now)
+        self.assertEqual(payload["kind"], "ci-deploy-v1")
+        self.assertEqual(payload["serverId"], "aws-app-01-ci-fleet")
+        self.assertEqual(payload["sentAt"], "2026-12-14T00:00:00Z")
+        self.assertEqual(
+            [entry["service"] for entry in payload["services"]],
+            ["api", "admin", "member", "home", "mail-web", "contact", "release", "auth"],
+        )
+        self.assertEqual(payload["services"][0]["imageSha"], sha)
+        # Services without a readable image stay present with a null SHA.
+        self.assertIsNone(payload["services"][1]["imageSha"])
+
+
 if __name__ == "__main__":
     unittest.main()

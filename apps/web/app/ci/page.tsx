@@ -9,9 +9,17 @@ import {
   StatusBadge,
   TableShell,
 } from "../../components/console-ui";
+import { getCiDeployView } from "../../lib/ci-deploy";
+import type { CiDeploySnapshot } from "../../lib/ci-deploy-core";
 import { getCiFleetView } from "../../lib/ci-fleet";
-import { getCiOverview, getCiRunners } from "../../lib/github-actions";
+import {
+  getCiOverview,
+  getCiRunners,
+  getDeployOverview,
+  type CiDeployWorkflow,
+} from "../../lib/github-actions";
 import type { CiWorkflowRun } from "../../lib/github-actions-core";
+import { DEPLOY_COMPONENTS, deployRunState, landingState } from "../../lib/github-deploy-core";
 import type { CiRunner } from "../../lib/github-runners-core";
 import styles from "./ci.module.css";
 
@@ -155,6 +163,168 @@ function RecentFailuresTable({ runs }: { runs: CiWorkflowRun[] }) {
   );
 }
 
+function shortSha(value: string | null): string {
+  return value ? value.slice(0, 8) : "—";
+}
+
+function DeployRunsTable({ workflows }: { workflows: CiDeployWorkflow[] }) {
+  return (
+    <TableShell label="デプロイ dispatch run 一覧">
+      <table className={styles.table}>
+        <thead>
+          <tr>
+            <th>Workflow</th>
+            <th>状態</th>
+            <th>対象 SHA</th>
+            <th>開始</th>
+            <th>更新</th>
+          </tr>
+        </thead>
+        <tbody>
+          {workflows.map((workflow) => {
+            const key = `${workflow.repo}/${workflow.workflowFile}`;
+            if (workflow.error) {
+              return (
+                <tr key={key}>
+                  <td>
+                    <span className={styles.primaryCell}>
+                      <strong>{workflow.label}</strong>
+                      <small>{workflow.repo}</small>
+                    </span>
+                  </td>
+                  <td>
+                    <StatusBadge tone="danger">取得失敗</StatusBadge>
+                  </td>
+                  <td>
+                    <code className={styles.repoCode}>{shortSha(workflow.mainSha)}</code>
+                  </td>
+                  <td>—</td>
+                  <td>—</td>
+                </tr>
+              );
+            }
+            if (workflow.runs.length === 0) {
+              return (
+                <tr key={key}>
+                  <td>
+                    <span className={styles.primaryCell}>
+                      <strong>{workflow.label}</strong>
+                      <small>{workflow.repo}</small>
+                    </span>
+                  </td>
+                  <td className={styles.meta}>dispatch run はありません</td>
+                  <td>
+                    <code className={styles.repoCode}>{shortSha(workflow.mainSha)}</code>
+                  </td>
+                  <td>—</td>
+                  <td>—</td>
+                </tr>
+              );
+            }
+            return workflow.runs.map((run) => {
+              const state = deployRunState(run);
+              return (
+                <tr key={`${key}#${run.id}`}>
+                  <td>
+                    <span className={styles.primaryCell}>
+                      <strong>
+                        <a href={run.htmlUrl} target="_blank" rel="noreferrer">
+                          {workflow.label}
+                        </a>
+                      </strong>
+                      <small>
+                        {workflow.repo} / #{run.runNumber}
+                        {run.actorLogin ? ` / ${run.actorLogin}` : ""}
+                      </small>
+                    </span>
+                  </td>
+                  <td>
+                    {state === "dispatching" ? (
+                      <StatusBadge tone="info">dispatch中</StatusBadge>
+                    ) : state === "success" ? (
+                      <StatusBadge tone="success">成功</StatusBadge>
+                    ) : state === "failure" ? (
+                      <StatusBadge tone="danger">失敗</StatusBadge>
+                    ) : (
+                      <StatusBadge tone="neutral">{run.conclusion ?? run.status}</StatusBadge>
+                    )}
+                  </td>
+                  <td>
+                    <code className={styles.repoCode}>{shortSha(run.headSha)}</code>
+                    {workflow.mainSha && run.headSha === workflow.mainSha ? (
+                      <span className={styles.meta}> (main)</span>
+                    ) : null}
+                  </td>
+                  <td>{formatDateTime(run.createdAt)}</td>
+                  <td>{formatDateTime(run.updatedAt)}</td>
+                </tr>
+              );
+            });
+          })}
+        </tbody>
+      </table>
+    </TableShell>
+  );
+}
+
+function LandingTable({
+  snapshot,
+  mainShas,
+}: {
+  snapshot: CiDeploySnapshot;
+  mainShas: Record<string, string | null>;
+}) {
+  const runningByService = new Map(
+    snapshot.services.map((service) => [service.service, service.imageSha]),
+  );
+  return (
+    <TableShell label="本番イメージ着地確認">
+      <table className={styles.table}>
+        <thead>
+          <tr>
+            <th>サービス</th>
+            <th>稼働 SHA</th>
+            <th>main SHA</th>
+            <th>状態</th>
+          </tr>
+        </thead>
+        <tbody>
+          {DEPLOY_COMPONENTS.map((component) => {
+            const runningSha = runningByService.get(component.key) ?? null;
+            const mainSha = mainShas[component.repo] ?? null;
+            const state = landingState(runningSha, mainSha);
+            return (
+              <tr key={component.key}>
+                <td>
+                  <span className={styles.primaryCell}>
+                    <strong>{component.label}</strong>
+                    <small>{component.repo}</small>
+                  </span>
+                </td>
+                <td>
+                  <code className={styles.repoCode}>{shortSha(runningSha)}</code>
+                </td>
+                <td>
+                  <code className={styles.repoCode}>{shortSha(mainSha)}</code>
+                </td>
+                <td>
+                  {state === "landed" ? (
+                    <StatusBadge tone="success">着地済み</StatusBadge>
+                  ) : state === "not_landed" ? (
+                    <StatusBadge tone="warning">未着地</StatusBadge>
+                  ) : (
+                    <StatusBadge tone="neutral">不明</StatusBadge>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </TableShell>
+  );
+}
+
 function formatAgeSeconds(seconds: number | null): string {
   if (seconds === null) return "—";
   if (seconds < 60) return `${seconds}秒`;
@@ -220,6 +390,14 @@ export default async function CiPage() {
     loadError = true;
     console.error("CI Overviewの取得に失敗しました", error);
   }
+
+  let deployOverview = null;
+  try {
+    deployOverview = await getDeployOverview();
+  } catch (error) {
+    console.error("Deploy Overviewの取得に失敗しました", error);
+  }
+  const deployView = await getCiDeployView();
 
   let runnersOverview = null;
   try {
@@ -330,10 +508,50 @@ export default async function CiPage() {
 
             <p className={styles.note}>
               サーバー側で60秒キャッシュしながら GitHub Actions API
-              をポーリングしています。デプロイ列車の着地確認は後続スライス（S3）で追加します。
+              をポーリングしています。
             </p>
           </>
         )}
+
+        <section className={styles.section} id="deploy">
+          <SectionHeader
+            title="デプロイ・列車"
+            description="Runtime 系 workflow の dispatch 状態と、本番イメージが main と一致しているか (着地) を確認します。稼働 SHA は app-01 のコレクタが送信し、5分以上受信がなければ不明と表示します。"
+          />
+          {deployOverview === null ? (
+            <StatePanel title="デプロイ情報を取得できませんでした" variant="error">
+              Console サーバー側の処理でエラーが発生しました。時間をおいて再読み込みしてください。
+            </StatePanel>
+          ) : deployOverview.state === "not_configured" ? (
+            <p className={styles.note}>
+              GitHub App が未設定のため、デプロイ情報を表示できません。
+            </p>
+          ) : deployOverview.state === "error" ? (
+            <StatePanel title="デプロイ情報の取得に失敗しました" variant="error">
+              {deployOverview.message}
+            </StatePanel>
+          ) : (
+            <>
+              <DeployRunsTable workflows={deployOverview.workflows} />
+              {deployView.state === "unknown" ? (
+                <StatePanel title="本番イメージの状態は不明です">
+                  コレクタからの受信が5分以上ないため、着地状態は表示しません。コレクタの稼働状況を確認してください。
+                </StatePanel>
+              ) : (
+                <>
+                  <p className={styles.note}>
+                    着地確認（最終受信 {formatDateTime(deployView.snapshot.receivedAt)} / 送信{" "}
+                    {formatDateTime(deployView.snapshot.sentAt)}）
+                  </p>
+                  <LandingTable
+                    snapshot={deployView.snapshot}
+                    mainShas={deployOverview.mainShas}
+                  />
+                </>
+              )}
+            </>
+          )}
+        </section>
 
         <section className={styles.section} id="runners">
           <SectionHeader
