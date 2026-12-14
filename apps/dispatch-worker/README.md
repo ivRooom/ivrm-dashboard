@@ -28,7 +28,7 @@ table reads (the `notification_channels` gate) need the bypass.
 | Env | Meaning |
 | --- | --- |
 | `DASHBOARD_DATABASE_URL_FILE` | File with the authenticator connection URL |
-| `DASHBOARD_PG_CA_FILE` | PG17 CA certificate (TLS verify-full, servername `ivrm-db-postgres.internal`) |
+| `DASHBOARD_PG_CA_FILE` | PG17 CA certificate (TLS verify-full, servername `ivrm-db-postgres.internal`). Ignored when the connection URL sets `sslmode=disable` (e.g. the PgBouncer relay endpoint, which takes no client TLS) |
 | `DASHBOARD_PG_ROLE` | Role to assume after connect (default `ivrm_dashboard_service`) |
 | `DISCORD_WEBHOOK_URL_FILE` | File with the Discord webhook URL. While unset/invalid the worker only marks `channel_unconfigured` and never claims. |
 | `WORKER_INTERVAL_MS` | Poll interval (default 60000) |

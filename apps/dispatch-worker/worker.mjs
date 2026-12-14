@@ -264,6 +264,18 @@ function createPool() {
   const connectionString = readEnvFileValue("DASHBOARD_DATABASE_URL");
   const caFile = process.env.DASHBOARD_PG_CA_FILE;
   if (!connectionString) throw new Error("DASHBOARD_DATABASE_URL is not configured");
+  // An explicit sslmode=disable in the connection string wins over the CA
+  // file: the PgBouncer relay endpoint takes no client TLS, so a relay URL
+  // must connect without TLS even while DASHBOARD_PG_CA_FILE stays set for
+  // the direct path. Every other URL (no sslmode, require, verify-full, ...)
+  // keeps its previous handling: pinned CA verification when a CA file is
+  // configured, otherwise pg's own connection-string parsing.
+  let sslModeDisabled = false;
+  try {
+    sslModeDisabled = new URL(connectionString).searchParams.get("sslmode") === "disable";
+  } catch {
+    // Not a URL-shaped string; let pg surface the error when connecting.
+  }
   // The connection authenticates as the PostgREST authenticator role and then
   // assumes the service role (BYPASSRLS), mirroring the Edge Function
   // service_role identity. Direct table reads (the channel gate) require it;
@@ -274,13 +286,15 @@ function createPool() {
     connectionString,
     max: 2,
     application_name: "ivrm-dispatch-worker",
-    ssl: caFile
-      ? {
-          ca: readFileSync(caFile, "utf8"),
-          servername: "ivrm-db-postgres.internal",
-          checkServerIdentity: (host, cert) => checkServerIdentity("ivrm-db-postgres.internal", cert),
-        }
-      : undefined,
+    ssl: sslModeDisabled
+      ? false
+      : caFile
+        ? {
+            ca: readFileSync(caFile, "utf8"),
+            servername: "ivrm-db-postgres.internal",
+            checkServerIdentity: (host, cert) => checkServerIdentity("ivrm-db-postgres.internal", cert),
+          }
+        : undefined,
   });
   pool.on("connect", async (client) => {
     await client.query(`SET ROLE ${assumeRole}`);
