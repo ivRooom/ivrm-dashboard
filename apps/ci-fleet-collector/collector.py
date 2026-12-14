@@ -5,11 +5,15 @@ number of running runner instances) through the AWS CLI and posts a signed
 snapshot to the Console ingest API. Read-only against AWS; the only write
 is the ingest POST. Runs once per invocation (systemd timer drives it).
 
-Since S3 it also reads the running image tag (= commit SHA) of each
-production service container via docker inspect and posts it as a deploy
-snapshot to the ci-deploy ingest, so the Console can show whether the
-production image matches the repo's main HEAD (着地確認). Both snapshots
-are collected and posted independently.
+Since S3 it also forwards the running image tag (= commit SHA) of each
+production service container as a deploy snapshot to the ci-deploy
+ingest, so the Console can show whether the production image matches
+the repo's main HEAD (着地確認). The tags are resolved by the root
+helper deploy_inspect.py, which writes them to a snapshot file; this
+collector only reads that file and never talks to docker (its user
+has no docker access on purpose). Both snapshots are collected and
+posted independently; a missing or stale deploy snapshot skips only
+the deploy post.
 
 The oldest-message age comes from the CloudWatch ApproximateAgeOfOldestMessage
 metric on purpose: receiving SQS messages here would bump their receive
@@ -42,20 +46,24 @@ DEFAULT_DLQ = "ivrm-ghr-queued-builds_dead_letter"
 MAX_QUEUE_MESSAGES = 100_000
 MAX_RUNNING_INSTANCES = 1_000
 
-# CI / Deploy 可視化 (S3): 着地確認の対象サービスと app-01 上のコンテナ名。
-# api / admin / member / home / contact は Console の runtime inventory に
-# 登録済みの名前。その他は既定値で、実ホストと異なる場合は環境変数
-# IVRM_CI_DEPLOY_CONTAINER_<KEY> (KEY は大文字、ハイフンはアンダースコア) で上書きする。
-DEPLOY_SERVICES = (
-    ("api", "ivrm-api"),
-    ("admin", "ivrm-admin"),
-    ("member", "ivrm-member"),
-    ("home", "ivrm-home"),
-    ("mail-web", "ivrm-mail-web"),
-    ("contact", "ivrm-contact"),
-    ("release", "ivrm-release"),
-    ("auth", "ivrm-auth"),
+# CI / Deploy 可視化 (S3): 着地確認の対象サービス (表示・送信順)。
+# 稼働イメージの SHA は root ヘルパー deploy_inspect.py が docker inspect で
+# 解決し、スナップショットファイルへ書き出す。このコレクタはファイルを読む
+# だけで docker には触らない。ファイルの場所は環境変数
+# IVRM_CI_DEPLOY_SNAPSHOT_FILE で上書きできる。
+DEPLOY_SERVICE_KEYS = (
+    "api",
+    "admin",
+    "member",
+    "home",
+    "mail-web",
+    "contact",
+    "release",
+    "auth",
 )
+DEFAULT_DEPLOY_SNAPSHOT_FILE = "/run/ivrm-ci-deploy/images.json"
+# ヘルパーは1分間隔で書き出すため、5分を超えたら供給が止まったとみなす。
+DEPLOY_SNAPSHOT_MAX_AGE_SECONDS = 300
 SHA_TAG_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -212,36 +220,6 @@ def collect(region, build_queue_name, dlq_name, now):
     return build_payload(build_total, build_oldest, dlq_total, running_instances, now)
 
 
-def extract_image_sha(image_ref):
-    """Image reference のタグがコミット SHA (40桁 hex) のときだけ取り出す。
-
-    digest 形式や latest 等のタグは「SHA では確認できない」として None。
-    """
-    if not image_ref or "@" in image_ref:
-        return None
-    tail = image_ref.rsplit("/", 1)[-1]
-    if tail.count(":") != 1:
-        return None
-    tag = tail.split(":", 1)[-1]
-    return tag if SHA_TAG_PATTERN.match(tag) else None
-
-
-def inspect_container_image(container):
-    """docker inspect でコンテナの作成イメージを読む。読めなければ None。"""
-    try:
-        completed = subprocess.run(
-            ["docker", "inspect", "--format", "{{.Config.Image}}", container],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if completed.returncode != 0:
-        return None
-    return completed.stdout.strip() or None
-
-
 def build_deploy_payload(service_shas, now):
     return {
         "kind": DEPLOY_KIND,
@@ -249,19 +227,57 @@ def build_deploy_payload(service_shas, now):
         "sentAt": now.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
         "services": [
             {"service": key, "imageSha": service_shas.get(key)}
-            for key, _container in DEPLOY_SERVICES
+            for key in DEPLOY_SERVICE_KEYS
         ],
     }
 
 
-def collect_deploy(environ, now):
+def parse_snapshot_time(raw):
+    if not isinstance(raw, str):
+        raise CollectionError("provider_error")
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        raise CollectionError("provider_error")
+    if parsed.tzinfo is None:
+        raise CollectionError("provider_error")
+    return parsed
+
+
+def read_deploy_snapshot(path, now):
+    """root ヘルパーが書いたスナップショットを読む。
+
+    ファイルが無い・壊れている・古い場合は CollectionError とし、その回の
+    deploy 送信だけを止める (fleet 収集には影響させない)。
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            snapshot = json.load(handle)
+    except (OSError, ValueError):
+        raise CollectionError("provider_error")
+    if not isinstance(snapshot, dict):
+        raise CollectionError("provider_error")
+    generated = parse_snapshot_time(snapshot.get("generatedAt"))
+    age_seconds = (now - generated).total_seconds()
+    if age_seconds > DEPLOY_SNAPSHOT_MAX_AGE_SECONDS or age_seconds < -60:
+        raise CollectionError("provider_error")
+    services = snapshot.get("services")
+    if not isinstance(services, dict):
+        raise CollectionError("provider_error")
     service_shas = {}
-    for key, default_container in DEPLOY_SERVICES:
-        env_name = "IVRM_CI_DEPLOY_CONTAINER_" + key.upper().replace("-", "_")
-        container = environ.get(env_name) or default_container
-        image = inspect_container_image(container)
-        service_shas[key] = extract_image_sha(image) if image else None
-    return build_deploy_payload(service_shas, now)
+    for key in DEPLOY_SERVICE_KEYS:
+        value = services.get(key)
+        if value is not None and not (
+            isinstance(value, str) and SHA_TAG_PATTERN.match(value)
+        ):
+            raise CollectionError("provider_error")
+        service_shas[key] = value
+    return service_shas
+
+
+def collect_deploy(environ, now):
+    path = environ.get("IVRM_CI_DEPLOY_SNAPSHOT_FILE") or DEFAULT_DEPLOY_SNAPSHOT_FILE
+    return build_deploy_payload(read_deploy_snapshot(path, now), now)
 
 
 def sign(secret, timestamp, nonce, body):
