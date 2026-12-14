@@ -32,6 +32,7 @@ export type CiWorkflowRun = {
   status: CiRunStatus;
   conclusion: CiRunConclusion | null;
   branch: string | null;
+  headSha: string | null;
   event: string;
   createdAt: string;
   updatedAt: string;
@@ -142,6 +143,12 @@ function nullableTimestamp(value: unknown): string | null {
   return timestamp(value);
 }
 
+// head_sha は S3 の着地表示で使う。欠落・形式不正でも run 自体は表示できるため、
+// 他フィールドと違い厳格にせず 40桁 hex のときだけ採用する。
+function commitShaOrNull(value: unknown): string | null {
+  return typeof value === "string" && /^[0-9a-f]{40}$/.test(value) ? value : null;
+}
+
 function parseRun(value: unknown, repo: string): CiWorkflowRun {
   const row = objectRow(value);
   if (!Number.isInteger(row.id) || (row.id as number) < 1) {
@@ -195,6 +202,7 @@ function parseRun(value: unknown, repo: string): CiWorkflowRun {
     status: row.status as CiRunStatus,
     conclusion: (row.conclusion ?? null) as CiRunConclusion | null,
     branch: (row.head_branch ?? null) as string | null,
+    headSha: commitShaOrNull(row.head_sha),
     event: row.event,
     createdAt: timestamp(row.created_at),
     updatedAt: timestamp(row.updated_at),

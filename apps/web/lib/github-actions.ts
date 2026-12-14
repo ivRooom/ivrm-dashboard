@@ -17,6 +17,11 @@ import {
   selectHomePcRunners,
   type CiRunner,
 } from "./github-runners-core";
+import {
+  DEPLOY_WORKFLOWS,
+  parseRepoMainSha,
+  selectDeployRuns,
+} from "./github-deploy-core";
 
 const GITHUB_API_BASE = "https://api.github.com";
 const GITHUB_ORG = "ivRooom";
@@ -268,6 +273,133 @@ async function loadOverview(): Promise<CiOverview> {
     recentFailures: selectRecentFailures(allRuns),
     repoErrors,
   };
+}
+
+export type CiDeployWorkflow = {
+  repo: string;
+  workflowFile: string;
+  label: string;
+  mainSha: string | null;
+  runs: CiWorkflowRun[];
+  error: string | null;
+};
+
+export type CiDeployOverview =
+  | { state: "not_configured"; generatedAt: string }
+  | { state: "error"; generatedAt: string; message: string }
+  | {
+      state: "ok";
+      generatedAt: string;
+      workflows: CiDeployWorkflow[];
+      mainShas: Record<string, string | null>;
+    };
+
+async function fetchRepoMainSha(token: string, repo: string): Promise<string> {
+  const encoded = encodeURIComponent(repo);
+  const payload = await githubFetch(`/repos/${GITHUB_ORG}/${encoded}/branches/main`, token);
+  return parseRepoMainSha(payload);
+}
+
+async function fetchWorkflowDispatchRuns(
+  token: string,
+  repo: string,
+  workflowFile: string,
+): Promise<CiWorkflowRun[]> {
+  const encodedRepo = encodeURIComponent(repo);
+  const encodedFile = encodeURIComponent(workflowFile);
+  const payload = await githubFetch(
+    `/repos/${GITHUB_ORG}/${encodedRepo}/actions/workflows/${encodedFile}/runs?event=workflow_dispatch&per_page=10`,
+    token,
+  );
+  return parseWorkflowRuns(payload, repo);
+}
+
+let deployCache: { expiresAtMs: number; value: CiDeployOverview } | null = null;
+
+export async function getDeployOverview(): Promise<CiDeployOverview> {
+  if (deployCache && deployCache.expiresAtMs > Date.now()) {
+    return deployCache.value;
+  }
+  const value = await loadDeployOverview();
+  const ttl = value.state === "ok" ? OVERVIEW_CACHE_MS : 15_000;
+  deployCache = { expiresAtMs: Date.now() + ttl, value };
+  return value;
+}
+
+async function loadDeployOverview(): Promise<CiDeployOverview> {
+  const generatedAt = new Date().toISOString();
+  const config = loadConfig();
+  if (!config) return { state: "not_configured", generatedAt };
+
+  let token: string;
+  try {
+    token = await getInstallationToken(config);
+  } catch (error) {
+    console.error("CI可視化 GitHub App認証に失敗しました", error);
+    return {
+      state: "error",
+      generatedAt,
+      message: "GitHub App の認証に失敗しました。App の登録状態と秘密鍵を確認してください。",
+    };
+  }
+
+  const repos = [...new Set(DEPLOY_WORKFLOWS.map((target) => target.repo))];
+
+  const mainShaEntries = await Promise.all(
+    repos.map(async (repo) => {
+      try {
+        return { repo, sha: await fetchRepoMainSha(token, repo) };
+      } catch (error) {
+        console.error(`CI可視化 ${repo} の main SHA取得に失敗しました`, error);
+        return { repo, sha: null };
+      }
+    }),
+  );
+  const mainShas: Record<string, string | null> = {};
+  for (const entry of mainShaEntries) mainShas[entry.repo] = entry.sha;
+
+  const workflows: CiDeployWorkflow[] = await Promise.all(
+    DEPLOY_WORKFLOWS.map(async (target) => {
+      const mainSha = mainShas[target.repo] ?? null;
+      try {
+        const runs = await fetchWorkflowDispatchRuns(token, target.repo, target.workflowFile);
+        return {
+          repo: target.repo,
+          workflowFile: target.workflowFile,
+          label: target.label,
+          mainSha,
+          runs: selectDeployRuns(runs, mainSha),
+          error: null,
+        };
+      } catch (error) {
+        console.error(
+          `CI可視化 ${target.repo}/${target.workflowFile} のdispatch run取得に失敗しました`,
+          error,
+        );
+        return {
+          repo: target.repo,
+          workflowFile: target.workflowFile,
+          label: target.label,
+          mainSha,
+          runs: [],
+          error: "取得失敗",
+        };
+      }
+    }),
+  );
+
+  const allFailed =
+    workflows.every((workflow) => workflow.error !== null) &&
+    Object.values(mainShas).every((sha) => sha === null);
+  if (allFailed) {
+    return {
+      state: "error",
+      generatedAt,
+      message: "全 repo のデプロイ情報を取得できませんでした。",
+    };
+  }
+
+  return { state: "ok", generatedAt, workflows, mainShas };
 }
 
 async function fetchRepoRunners(token: string, repo: string): Promise<CiRunner[]> {

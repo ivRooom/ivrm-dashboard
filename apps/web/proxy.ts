@@ -174,6 +174,6 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
 
 export const config = {
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|robots.txt|sitemap.xml|cdn-cgi/|api/health|api/agent/heartbeat|api/agent/cloud(?:/)?$|api/agent/ci-fleet(?:/)?$|api/agent/runtime(?:/)?$|api/agent/backups(?:/)?$|api/agent/logs(?:/)?$|api/agent/operations/(?:claim|transition)(?:/)?$|api/public/status-feed(?:/)?$|api/reliability/burn-reconcile(?:/)?$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|robots.txt|sitemap.xml|cdn-cgi/|api/health|api/agent/heartbeat|api/agent/cloud(?:/)?$|api/agent/ci-fleet(?:/)?$|api/agent/ci-deploy(?:/)?$|api/agent/runtime(?:/)?$|api/agent/backups(?:/)?$|api/agent/logs(?:/)?$|api/agent/operations/(?:claim|transition)(?:/)?$|api/public/status-feed(?:/)?$|api/reliability/burn-reconcile(?:/)?$).*)",
   ],
 };

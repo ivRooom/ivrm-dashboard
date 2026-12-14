@@ -1,9 +1,15 @@
-"""CI fleet collector for app-01 (CI / Deploy 可視化 S2).
+"""CI fleet collector for app-01 (CI / Deploy 可視化 S2 + S3).
 
 Reads the github-aws-runners fleet state (SQS build queue / DLQ and the
 number of running runner instances) through the AWS CLI and posts a signed
 snapshot to the Console ingest API. Read-only against AWS; the only write
 is the ingest POST. Runs once per invocation (systemd timer drives it).
+
+Since S3 it also reads the running image tag (= commit SHA) of each
+production service container via docker inspect and posts it as a deploy
+snapshot to the ci-deploy ingest, so the Console can show whether the
+production image matches the repo's main HEAD (着地確認). Both snapshots
+are collected and posted independently.
 
 The oldest-message age comes from the CloudWatch ApproximateAgeOfOldestMessage
 metric on purpose: receiving SQS messages here would bump their receive
@@ -17,6 +23,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -26,12 +33,30 @@ import urllib.request
 
 SERVER_ID = "aws-app-01-ci-fleet"
 KIND = "ci-fleet-v1"
+DEPLOY_KIND = "ci-deploy-v1"
 DEFAULT_INGEST_URL = "https://console.ivrm.jp/api/agent/ci-fleet"
+DEFAULT_DEPLOY_INGEST_URL = "https://console.ivrm.jp/api/agent/ci-deploy"
 DEFAULT_REGION = "ap-northeast-1"
 DEFAULT_BUILD_QUEUE = "ivrm-ghr-queued-builds"
 DEFAULT_DLQ = "ivrm-ghr-queued-builds_dead_letter"
 MAX_QUEUE_MESSAGES = 100_000
 MAX_RUNNING_INSTANCES = 1_000
+
+# CI / Deploy 可視化 (S3): 着地確認の対象サービスと app-01 上のコンテナ名。
+# api / admin / member / home / contact は Console の runtime inventory に
+# 登録済みの名前。その他は既定値で、実ホストと異なる場合は環境変数
+# IVRM_CI_DEPLOY_CONTAINER_<KEY> (KEY は大文字、ハイフンはアンダースコア) で上書きする。
+DEPLOY_SERVICES = (
+    ("api", "ivrm-api"),
+    ("admin", "ivrm-admin"),
+    ("member", "ivrm-member"),
+    ("home", "ivrm-home"),
+    ("mail-web", "ivrm-mail-web"),
+    ("contact", "ivrm-contact"),
+    ("release", "ivrm-release"),
+    ("auth", "ivrm-auth"),
+)
+SHA_TAG_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 
 
 class CollectionError(Exception):
@@ -187,13 +212,65 @@ def collect(region, build_queue_name, dlq_name, now):
     return build_payload(build_total, build_oldest, dlq_total, running_instances, now)
 
 
+def extract_image_sha(image_ref):
+    """Image reference のタグがコミット SHA (40桁 hex) のときだけ取り出す。
+
+    digest 形式や latest 等のタグは「SHA では確認できない」として None。
+    """
+    if not image_ref or "@" in image_ref:
+        return None
+    tail = image_ref.rsplit("/", 1)[-1]
+    if tail.count(":") != 1:
+        return None
+    tag = tail.split(":", 1)[-1]
+    return tag if SHA_TAG_PATTERN.match(tag) else None
+
+
+def inspect_container_image(container):
+    """docker inspect でコンテナの作成イメージを読む。読めなければ None。"""
+    try:
+        completed = subprocess.run(
+            ["docker", "inspect", "--format", "{{.Config.Image}}", container],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.strip() or None
+
+
+def build_deploy_payload(service_shas, now):
+    return {
+        "kind": DEPLOY_KIND,
+        "serverId": SERVER_ID,
+        "sentAt": now.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "services": [
+            {"service": key, "imageSha": service_shas.get(key)}
+            for key, _container in DEPLOY_SERVICES
+        ],
+    }
+
+
+def collect_deploy(environ, now):
+    service_shas = {}
+    for key, default_container in DEPLOY_SERVICES:
+        env_name = "IVRM_CI_DEPLOY_CONTAINER_" + key.upper().replace("-", "_")
+        container = environ.get(env_name) or default_container
+        image = inspect_container_image(container)
+        service_shas[key] = extract_image_sha(image) if image else None
+    return build_deploy_payload(service_shas, now)
+
+
 def sign(secret, timestamp, nonce, body):
     return hmac.new(
         secret.encode(), timestamp.encode() + b"." + nonce.encode() + b"." + body, hashlib.sha256
     ).hexdigest()
 
 
-def post_envelope(url, secret, body):
+def post_envelope(url, secret, body, user_agent="ivrm-agent/ci-fleet-v1"):
     """署名付き envelope を1回送信する。試行ごとに nonce を新規発行する。"""
     timestamp, nonce = str(int(time.time())), secrets.token_hex(16)
     request = urllib.request.Request(
@@ -201,7 +278,7 @@ def post_envelope(url, secret, body):
         data=body,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "ivrm-agent/ci-fleet-v1",
+            "User-Agent": user_agent,
             "X-IVRM-Agent-ID": SERVER_ID,
             "X-IVRM-Timestamp": timestamp,
             "X-IVRM-Nonce": nonce,
@@ -224,13 +301,35 @@ def main():
         region = os.environ.get("AWS_REGION", DEFAULT_REGION)
         build_queue_name = os.environ.get("IVRM_CI_FLEET_BUILD_QUEUE", DEFAULT_BUILD_QUEUE)
         dlq_name = os.environ.get("IVRM_CI_FLEET_DLQ", DEFAULT_DLQ)
-        payload = collect(region, build_queue_name, dlq_name, dt.datetime.now(dt.timezone.utc))
+        fleet_url = os.environ.get("IVRM_CI_FLEET_INGEST_URL", DEFAULT_INGEST_URL)
+        deploy_url = os.environ.get("IVRM_CI_DEPLOY_INGEST_URL", DEFAULT_DEPLOY_INGEST_URL)
+        now = dt.datetime.now(dt.timezone.utc)
+
+        # fleet と deploy は独立に収集・送信する (片方の失敗でもう片方を止めない)。
+        payloads = []
+        failures = 0
+        try:
+            payload = collect(region, build_queue_name, dlq_name, now)
+            payloads.append((payload, fleet_url, "ivrm-agent/ci-fleet-v1"))
+        except Exception:
+            failures += 1
+        try:
+            payload = collect_deploy(os.environ, now)
+            payloads.append((payload, deploy_url, "ivrm-agent/ci-deploy-v1"))
+        except Exception:
+            failures += 1
+
         if args.dry_run:
-            print(json.dumps(payload))
-            return 0
-        body = json.dumps(payload, separators=(",", ":")).encode()
-        url = os.environ.get("IVRM_CI_FLEET_INGEST_URL", DEFAULT_INGEST_URL)
-        post_envelope(url, secret, body)
+            print(json.dumps([payload for payload, _url, _ua in payloads]))
+            return 0 if failures == 0 else 1
+        for payload, url, user_agent in payloads:
+            body = json.dumps(payload, separators=(",", ":")).encode()
+            try:
+                post_envelope(url, secret, body, user_agent)
+            except Exception:
+                failures += 1
+        if failures:
+            raise CollectionError("provider_error")
         print(json.dumps({"accepted": True}))
         return 0
     except Exception:
