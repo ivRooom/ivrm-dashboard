@@ -1,0 +1,73 @@
+# PROPOSAL — not an active workflow.
+#
+# Target location: .github/workflows/deploy-web.yml
+#
+# The GitHub App cannot write under .github/workflows/ (403), so this
+# file is kept here as the reviewed source of truth. At G2/G3 it must be
+# installed at the target location by the repository Owner through the
+# GitHub web editor (full-file replace) or by a commit from Kanata, and
+# verified byte-for-byte against this proposal.
+#
+# Shape follows the ivrm-web W3 deploys: manual dispatch on the home-PC
+# self-hosted runner (native ARM64 build), push to ECR, then update the
+# image reference on app-01 and recreate only the web service. It is
+# dispatch-only on purpose: after the migration, merging to main must
+# not deploy the console by itself (deploy-train operates the dispatch).
+
+name: Deploy Web (app-01)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_deploy:
+        description: "Type DEPLOY to confirm deploying console web to app-01"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-web-app01
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: inputs.confirm_deploy == 'DEPLOY'
+    runs-on: [self-hosted, home-pc]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Resolve image tag
+        id: img
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          echo "image=${AWS_ACCOUNT_ID}.dkr.ecr.ap-northeast-1.amazonaws.com/ivrm/dashboard-web:${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-northeast-1
+
+      - name: Log in to ECR
+        run: |
+          aws ecr get-login-password --region ap-northeast-1 \
+            | docker login --username AWS --password-stdin \
+              "${AWS_ACCOUNT_ID}.dkr.ecr.ap-northeast-1.amazonaws.com"
+
+      - name: Build and push
+        run: |
+          docker build -f apps/web/Dockerfile -t "${{ steps.img.outputs.image }}" .
+          docker push "${{ steps.img.outputs.image }}"
+
+      - name: Deploy on app-01
+        run: |
+          ssh -F /home/hatch/.ssh/config ivrm-app-ts \
+            "cd /opt/ivrm/dashboard && \
+             IVRM_DASHBOARD_WEB_IMAGE='${{ steps.img.outputs.image }}' \
+             sudo -n docker compose -f docker-compose.yml -f docker-compose.web.yml up -d web"
