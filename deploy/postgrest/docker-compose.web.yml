@@ -12,9 +12,34 @@
 # Runtime env is supplied through the stack .env on the host
 # (/opt/ivrm/dashboard/.env) at G3, transcribed from the current Vercel
 # project. SUPABASE_URL is the one deliberate change: on app-01 the web
-# app talks to the sibling PostgREST container over ivrm-runtime-edge
-# instead of the public endpoint used from Vercel.
+# app talks to the sibling rest-bridge over ivrm-runtime-edge instead
+# of the public endpoint used from Vercel. The bridge strips the
+# /rest/v1 prefix the app prepends to every data URL and forwards to
+# the plain PostgREST container, which serves those routes at the root
+# (see rest-bridge.Caddyfile).
 services:
+  rest-bridge:
+    image: caddy:2-alpine
+    container_name: ivrm-dashboard-rest-bridge
+    restart: unless-stopped
+    # Tiny prefix-stripping proxy; measured footprint is a few tens of
+    # MB. The cap keeps a proxy fault from starving the host.
+    mem_limit: 128m
+    volumes:
+      - ./rest-bridge.Caddyfile:/etc/caddy/Caddyfile:ro
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -qO-
+        - "http://127.0.0.1:3000/rest/v1/"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - ivrm-runtime-edge
+
   web:
     image: ${IVRM_DASHBOARD_WEB_IMAGE:?IVRM_DASHBOARD_WEB_IMAGE is required}
     container_name: ivrm-dashboard-web
@@ -26,7 +51,7 @@ services:
       NODE_ENV: production
       PORT: "3000"
       HOSTNAME: "0.0.0.0"
-      SUPABASE_URL: http://ivrm-postgrest:3000
+      SUPABASE_URL: http://ivrm-dashboard-rest-bridge:3000
       SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
       IVRM_AGENT_SECRETS_JSON: ${IVRM_AGENT_SECRETS_JSON}
       IVRM_AGENT_SECRETS_ADDITIONAL_JSON: ${IVRM_AGENT_SECRETS_ADDITIONAL_JSON:-{}}
@@ -45,6 +70,8 @@ services:
       GITHUB_CI_APP_ID: ${GITHUB_CI_APP_ID:-}
       GITHUB_CI_APP_PRIVATE_KEY: ${GITHUB_CI_APP_PRIVATE_KEY:-}
       MINECRAFT_STATUS_BASE_URL: ${MINECRAFT_STATUS_BASE_URL:-}
+    depends_on:
+      - rest-bridge
     healthcheck:
       test:
         - CMD
