@@ -1,0 +1,10 @@
+# Build context exclusions for apps/web/Dockerfile (context = repo root).
+# apps/dispatch-worker builds with its own context and is unaffected.
+.git
+**/node_modules
+**/.next
+**/coverage
+**/*.log
+.env
+.env.*
+!.env.example

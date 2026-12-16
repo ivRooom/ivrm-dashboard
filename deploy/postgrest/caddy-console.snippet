@@ -1,0 +1,17 @@
+# Caddy routing for console.ivrm.jp on app-01 — migration 案2 (G4).
+#
+# The host Caddyfile (/etc/caddy/Caddyfile in the ivrm-runtime-caddy
+# container) routes every public hostname inside a single :80 site block
+# with @host matchers (see the existing admin/member/ai blocks). At G4,
+# add the block below to that site, reload Caddy, and point the
+# Cloudflare Tunnel public hostname console.ivrm.jp at the host Caddy
+# (http://localhost:8080), like the other ivrm.jp hostnames.
+#
+# Until G4 the hostname keeps pointing at Vercel, so adding this block
+# alone changes nothing user-visible; it only takes effect once the
+# tunnel route exists.
+
+  @consoleHost host console.ivrm.jp
+  handle @consoleHost {
+    reverse_proxy ivrm-dashboard-web:3000
+  }

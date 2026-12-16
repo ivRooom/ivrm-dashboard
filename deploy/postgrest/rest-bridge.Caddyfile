@@ -1,0 +1,19 @@
+# ivrm-dashboard REST bridge.
+#
+# The web app builds every data URL as SUPABASE_URL + "/rest/v1/..."
+# (the Supabase Cloud layout). The plain PostgREST container in this
+# stack serves the same routes at the root, so without a bridge every
+# data read 404s. This Caddy instance strips the /rest/v1 prefix and
+# forwards to PostgREST; the web app points SUPABASE_URL at it.
+# Only /rest/v1 is exposed; anything else is a 404.
+:3000 {
+	handle_path /rest/v1/* {
+		reverse_proxy ivrm-postgrest:3000
+	}
+
+	handle_path /rest/v1 {
+		reverse_proxy ivrm-postgrest:3000
+	}
+
+	respond "not_found" 404
+}

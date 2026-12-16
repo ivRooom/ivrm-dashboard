@@ -1,0 +1,87 @@
+# Console web (console.ivrm.jp) on app-01 — migration 案2 (G2).
+#
+# This is an override for the existing dashboard stack. It is applied
+# together with docker-compose.yml in this directory:
+#   docker compose -f docker-compose.yml -f docker-compose.web.yml up -d web
+#
+# The existing services (postgrest / dispatch-worker) are untouched.
+# The image is built from apps/web/Dockerfile (Next.js standalone) and
+# pushed to ECR ivrm/dashboard-web; the deploy workflow sets
+# IVRM_DASHBOARD_WEB_IMAGE to the exact tag to run.
+#
+# Runtime env is supplied through the stack .env on the host
+# (/opt/ivrm/dashboard/.env) at G3, transcribed from the current Vercel
+# project. SUPABASE_URL is the one deliberate change: on app-01 the web
+# app talks to the sibling rest-bridge over ivrm-runtime-edge instead
+# of the public endpoint used from Vercel. The bridge strips the
+# /rest/v1 prefix the app prepends to every data URL and forwards to
+# the plain PostgREST container, which serves those routes at the root
+# (see rest-bridge.Caddyfile).
+services:
+  rest-bridge:
+    image: caddy:2-alpine
+    container_name: ivrm-dashboard-rest-bridge
+    restart: unless-stopped
+    # Tiny prefix-stripping proxy; measured footprint is a few tens of
+    # MB. The cap keeps a proxy fault from starving the host.
+    mem_limit: 128m
+    volumes:
+      - ./rest-bridge.Caddyfile:/etc/caddy/Caddyfile:ro
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -qO-
+        - "http://127.0.0.1:3000/rest/v1/"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - ivrm-runtime-edge
+
+  web:
+    image: ${IVRM_DASHBOARD_WEB_IMAGE:?IVRM_DASHBOARD_WEB_IMAGE is required}
+    container_name: ivrm-dashboard-web
+    restart: unless-stopped
+    # app-01 is a t4g.small (2 GiB). The cap keeps a web RSS spike from
+    # starving the other services; expected steady RSS is 150-350 MB.
+    mem_limit: 512m
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      SUPABASE_URL: http://ivrm-dashboard-rest-bridge:3000
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
+      IVRM_AGENT_SECRETS_JSON: ${IVRM_AGENT_SECRETS_JSON}
+      IVRM_AGENT_SECRETS_ADDITIONAL_JSON: ${IVRM_AGENT_SECRETS_ADDITIONAL_JSON:-{}}
+      IVRM_OPERATION_REQUESTS_ENABLED: ${IVRM_OPERATION_REQUESTS_ENABLED:-false}
+      IVRM_RUNTIME_INVENTORY_ENABLED: ${IVRM_RUNTIME_INVENTORY_ENABLED:-false}
+      IVRM_RUNTIME_HERTA_SECRET: ${IVRM_RUNTIME_HERTA_SECRET:-}
+      IVRM_ACCESS_MODE: ${IVRM_ACCESS_MODE}
+      CF_ACCESS_AUD: ${CF_ACCESS_AUD}
+      CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN}
+      IVRM_DISCORD_AUTH_MODE: ${IVRM_DISCORD_AUTH_MODE}
+      DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID}
+      DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET}
+      DISCORD_GUILD_ID: ${DISCORD_GUILD_ID}
+      DISCORD_REDIRECT_URI: ${DISCORD_REDIRECT_URI:-https://console.ivrm.jp/api/auth/discord/callback}
+      IVRM_DISCORD_ROLE_MAP_JSON: ${IVRM_DISCORD_ROLE_MAP_JSON}
+      IVRM_DISCORD_SESSION_TTL_SECONDS: ${IVRM_DISCORD_SESSION_TTL_SECONDS:-}
+      GITHUB_CI_APP_ID: ${GITHUB_CI_APP_ID:-}
+      GITHUB_CI_APP_PRIVATE_KEY: ${GITHUB_CI_APP_PRIVATE_KEY:-}
+      MINECRAFT_STATUS_BASE_URL: ${MINECRAFT_STATUS_BASE_URL:-}
+    depends_on:
+      - rest-bridge
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/api/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - ivrm-runtime-edge
