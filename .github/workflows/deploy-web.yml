@@ -1,0 +1,123 @@
+# Deploy Web (app-01) — G3 revised version.
+#
+# Target location: .github/workflows/deploy-web.yml in ivRooom/ivrm-dashboard
+#
+# This revises the G2 proposal (deploy/postgrest/deploy-web.workflow.yml.proposal)
+# in two places, following the established ivrm-web runtime workflows
+# (e.g. aws-admin-runtime.yml):
+#   1. AWS auth is OIDC (vars.AWS_ROLE_ARN -> role
+#      ivrm-dashboard-github-deploy-role), not static access-key secrets.
+#      No AWS secrets are registered in this repository.
+#   2. The app-01 update runs through SSM send-command (AWS-RunShellScript)
+#      instead of SSH from the runner.
+# Required repository variables (Settings > Secrets and variables > Actions
+# > Variables): AWS_ACCOUNT_ID=911291529944, AWS_REGION=ap-northeast-1,
+# AWS_ROLE_ARN=arn:aws:iam::911291529944:role/ivrm-dashboard-github-deploy-role,
+# AWS_EC2_INSTANCE_ID=i-05e3efb4c02b39824,
+# AWS_ECR_DASHBOARD_WEB_REPOSITORY=ivrm/dashboard-web
+#
+# Install via the repository Owner's GitHub web editor (full-file replace)
+# and verify byte-for-byte against this file; the GitHub App cannot write
+# under .github/workflows/ (403).
+
+name: Deploy Web (app-01)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_deploy:
+        description: "Type DEPLOY to confirm deploying console web to app-01"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-web-app01
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: inputs.confirm_deploy == 'DEPLOY'
+    runs-on: [self-hosted, home-pc]
+    timeout-minutes: 60
+    environment: aws-runtime
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify AWS account
+        shell: bash
+        env:
+          EXPECTED_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          actual_account_id="$(aws sts get-caller-identity --query Account --output text)"
+          test "$actual_account_id" = "$EXPECTED_ACCOUNT_ID"
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push
+        shell: bash
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ vars.AWS_ECR_DASHBOARD_WEB_REPOSITORY }}:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build -f apps/web/Dockerfile -t "$IMAGE" .
+          docker push "$IMAGE"
+
+      - name: Deploy on app-01 via SSM
+        shell: bash
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          INSTANCE_ID: ${{ vars.AWS_EC2_INSTANCE_ID }}
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ vars.AWS_ECR_DASHBOARD_WEB_REPOSITORY }}:${{ github.sha }}
+        run: |
+          set -Eeuo pipefail
+          compose_b64="$(base64 -w 0 deploy/postgrest/docker-compose.yml)"
+          web_b64="$(base64 -w 0 deploy/postgrest/docker-compose.web.yml)"
+          parameters="$(jq -cn \
+            --arg compose "$compose_b64" \
+            --arg web "$web_b64" \
+            --arg image "$IMAGE" \
+            '{commands:[
+              "set -Eeuo pipefail",
+              "sudo mkdir -p /opt/ivrm/dashboard",
+              ("echo " + ($compose|@sh) + " | base64 -d | sudo tee /opt/ivrm/dashboard/docker-compose.yml >/dev/null"),
+              ("echo " + ($web|@sh) + " | base64 -d | sudo tee /opt/ivrm/dashboard/docker-compose.web.yml >/dev/null"),
+              ("cd /opt/ivrm/dashboard && IVRM_DASHBOARD_WEB_IMAGE=" + ($image|@sh) + " sudo -n -E docker compose -f docker-compose.yml -f docker-compose.web.yml up -d web"),
+              "sudo -n docker ps --filter name=ivrm-dashboard-web --format \"{{.Names}} {{.Status}}\""
+            ]}')"
+          command_id="$(aws ssm send-command \
+            --region "$AWS_REGION" \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "deploy ivrm-dashboard web ${{ github.sha }}" \
+            --parameters "$parameters" \
+            --query "Command.CommandId" --output text)"
+          echo "SSM command: $command_id"
+          for i in $(seq 1 60); do
+            status="$(aws ssm get-command-invocation \
+              --region "$AWS_REGION" \
+              --command-id "$command_id" \
+              --instance-id "$INSTANCE_ID" \
+              --query "Status" --output text)"
+            echo "status: $status"
+            case "$status" in
+              Success) break ;;
+              Failed|Cancelled|TimedOut) exit 1 ;;
+            esac
+            sleep 10
+          done
+          test "$status" = "Success"
