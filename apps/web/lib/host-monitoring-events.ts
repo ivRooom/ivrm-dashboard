@@ -1,4 +1,14 @@
 import type { HistoryRange } from "./history";
+import {
+  HOST_MONITORING_CACHE_TTL_MS,
+  TtlPromiseCache,
+  parseHostEventSummaryRows,
+  summarizeHostEvents,
+  type HostEventSummary,
+  type HostLatestEvent,
+} from "./host-monitoring-summary-core";
+
+export type { HostEventSummary, HostLatestEvent };
 
 export type HostMonitoringEventType =
   | "host_reboot_detected"
@@ -120,14 +130,28 @@ function parseRow(row: HostMonitoringEventRow): HostMonitoringEvent | null {
   };
 }
 
+type EventsRpcName =
+  | "get_host_monitoring_events_v2"
+  | "get_host_monitoring_gap_events_v1";
+
+// 集計 RPC が未適用の DB では PostgREST が 404 を返す。その場合だけ
+// 従来経路へフォールバックさせるための内部エラー (Issue #274 の fail-soft)。
+class RpcMissingError extends Error {
+  constructor(rpcName: string) {
+    super(`${rpcName}が見つかりません`);
+    this.name = "RpcMissingError";
+  }
+}
+
 async function fetchEventPage(
+  rpcName: EventsRpcName,
   range: HistoryRange,
   serverId: string | null,
   beforeAt: string | null,
   beforeId: number | null,
 ): Promise<HostMonitoringEvent[]> {
   const { url, serviceRoleKey } = supabaseConfiguration();
-  const response = await fetch(`${url}/rest/v1/rpc/get_host_monitoring_events_v2`, {
+  const response = await fetch(`${url}/rest/v1/rpc/${rpcName}`, {
     method: "POST",
     headers: {
       apikey: serviceRoleKey,
@@ -147,36 +171,41 @@ async function fetchEventPage(
   });
 
   if (!response.ok) {
-    throw new Error(`get_host_monitoring_events_v2が${response.status}を返しました`);
+    if (response.status === 404) {
+      throw new RpcMissingError(rpcName);
+    }
+    throw new Error(`${rpcName}が${response.status}を返しました`);
   }
 
   const payload: unknown = await response.json();
   if (!Array.isArray(payload)) {
-    throw new Error("get_host_monitoring_events_v2が配列以外を返しました");
+    throw new Error(`${rpcName}が配列以外を返しました`);
   }
 
   const events = payload.map((row) => parseRow(row as HostMonitoringEventRow));
   if (events.some((event) => event === null)) {
-    throw new Error("get_host_monitoring_events_v2のレスポンス形式が不正です");
+    throw new Error(`${rpcName}のレスポンス形式が不正です`);
   }
   return events as HostMonitoringEvent[];
 }
 
-export async function getHostMonitoringEvents(
+async function fetchAllEventPages(
+  rpcName: EventsRpcName,
   range: HistoryRange,
-  serverId?: string | null,
+  safeServerId: string | null,
 ): Promise<HostMonitoringEvent[]> {
-  const safeServerId = serverId?.trim() || null;
-  if (safeServerId && !isValidHostServerId(safeServerId)) {
-    throw new Error("Host識別子が不正です");
-  }
-
   const events: HostMonitoringEvent[] = [];
   let beforeAt: string | null = null;
   let beforeId: number | null = null;
 
   while (true) {
-    const page = await fetchEventPage(range, safeServerId, beforeAt, beforeId);
+    const page = await fetchEventPage(
+      rpcName,
+      range,
+      safeServerId,
+      beforeAt,
+      beforeId,
+    );
     events.push(...page);
     if (page.length < PAGE_SIZE) {
       break;
@@ -191,4 +220,130 @@ export async function getHostMonitoringEvents(
   }
 
   return events;
+}
+
+function requireValidServerId(serverId: string | null): void {
+  if (serverId && !isValidHostServerId(serverId)) {
+    throw new Error("Host識別子が不正です");
+  }
+}
+
+// B2 (Issue #274): AutoRefresh の再描画が短間隔で重なるため、範囲内の
+// 全件取得結果を TTL 30秒だけプロセス内で共有する。失敗は保持しない。
+const hostMonitoringEventsCache = new TtlPromiseCache<HostMonitoringEvent[]>(
+  HOST_MONITORING_CACHE_TTL_MS,
+);
+
+export async function getHostMonitoringEvents(
+  range: HistoryRange,
+  serverId?: string | null,
+): Promise<HostMonitoringEvent[]> {
+  const safeServerId = serverId?.trim() || null;
+  requireValidServerId(safeServerId);
+
+  const cacheKey = `${range}:${safeServerId ?? ""}`;
+  const cached = hostMonitoringEventsCache.get(cacheKey, Date.now());
+  if (cached) {
+    return cached;
+  }
+
+  const promise = fetchAllEventPages(
+    "get_host_monitoring_events_v2",
+    range,
+    safeServerId,
+  );
+  hostMonitoringEventsCache.set(cacheKey, promise, Date.now());
+  promise.catch(() => {
+    hostMonitoringEventsCache.deleteIfMatch(cacheKey, promise);
+  });
+  return promise;
+}
+
+// B3 (Issue #274): heartbeat_gap_detected だけを返す集計寄り RPC。
+// 未適用の DB では従来の全件取得から gap だけを抜き出して代替する。
+export async function getHostMonitoringGapEvents(
+  range: HistoryRange,
+  serverId?: string | null,
+): Promise<HostMonitoringEvent[]> {
+  const safeServerId = serverId?.trim() || null;
+  requireValidServerId(safeServerId);
+
+  try {
+    return await fetchAllEventPages(
+      "get_host_monitoring_gap_events_v1",
+      range,
+      safeServerId,
+    );
+  } catch (error) {
+    if (!(error instanceof RpcMissingError)) {
+      throw error;
+    }
+    const events = await getHostMonitoringEvents(range, safeServerId);
+    return events.filter(
+      (event) => event.eventType === "heartbeat_gap_detected",
+    );
+  }
+}
+
+async function fetchHostMonitoringSummary(
+  range: HistoryRange,
+  serverId: string | null,
+): Promise<HostEventSummary[]> {
+  const { url, serviceRoleKey } = supabaseConfiguration();
+  const response = await fetch(
+    `${url}/rest/v1/rpc/get_host_monitoring_summary_v1`,
+    {
+      method: "POST",
+      headers: {
+        apikey: serviceRoleKey,
+        Authorization: `Bearer ${serviceRoleKey}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        p_range: range,
+        p_server_id: serverId,
+      }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000),
+    },
+  );
+
+  if (!response.ok) {
+    if (response.status === 404) {
+      throw new RpcMissingError("get_host_monitoring_summary_v1");
+    }
+    throw new Error(
+      `get_host_monitoring_summary_v1が${response.status}を返しました`,
+    );
+  }
+
+  const payload: unknown = await response.json();
+  const summaries = parseHostEventSummaryRows(payload);
+  if (!summaries) {
+    throw new Error("get_host_monitoring_summary_v1のレスポンス形式が不正です");
+  }
+  return summaries;
+}
+
+// B3 (Issue #274): ホスト別集計 (総件数・warning 件数・最新イベント) のみを
+// 返す RPC。未適用の DB では B2 キャッシュ経由の全件取得から集計して代替する。
+// フォールバック時はイベントの無いホストが結果に含まれないが、呼び出し側は
+// 「無い = 0件・最新なし」として扱うため表示は同一になる。
+export async function getHostMonitoringSummary(
+  range: HistoryRange,
+  serverId?: string | null,
+): Promise<HostEventSummary[]> {
+  const safeServerId = serverId?.trim() || null;
+  requireValidServerId(safeServerId);
+
+  try {
+    return await fetchHostMonitoringSummary(range, safeServerId);
+  } catch (error) {
+    if (!(error instanceof RpcMissingError)) {
+      throw error;
+    }
+    const events = await getHostMonitoringEvents(range, safeServerId);
+    return summarizeHostEvents(events);
+  }
 }

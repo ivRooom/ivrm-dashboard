@@ -9,7 +9,9 @@ import {
   type ConsoleTone,
 } from "../../components/console-ui";
 import {
-  getHostMonitoringEvents,
+  getHostMonitoringSummary,
+  type HostEventSummary,
+  type HostLatestEvent,
   type HostMonitoringEvent,
 } from "../../lib/host-monitoring-events";
 import {
@@ -113,10 +115,12 @@ export default async function HostsPage() {
     console.error("ホスト一覧の監視Snapshot取得に失敗しました", error);
   }
 
-  let hostEvents: HostMonitoringEvent[] = [];
+  // Issue #274: 従来は30日分の全行を取得していたが、使うのは warning 件数と
+  // ホスト別・最新イベントだけなので集計 RPC に切り替えた (表示は同一)。
+  let hostSummary: HostEventSummary[] = [];
   let eventError = false;
   try {
-    hostEvents = await getHostMonitoringEvents("30d");
+    hostSummary = await getHostMonitoringSummary("30d");
   } catch (error) {
     eventError = true;
     console.error("ホスト監視イベントの取得に失敗しました", error);
@@ -125,10 +129,15 @@ export default async function HostsPage() {
   const online = hosts.filter((host) => host.status === "online").length;
   const delayed = hosts.filter((host) => host.status === "stale").length;
   const offline = hosts.filter((host) => host.status === "offline").length;
-  const warningEvents = hostEvents.filter((event) => event.severity === "warning").length;
-  const latestEventByHost = new Map<string, HostMonitoringEvent>();
-  for (const event of hostEvents) {
-    if (!latestEventByHost.has(event.hostId)) latestEventByHost.set(event.hostId, event);
+  const warningEvents = hostSummary.reduce(
+    (total, summary) => total + summary.warningCount,
+    0,
+  );
+  const latestEventByHost = new Map<string, HostLatestEvent>();
+  for (const summary of hostSummary) {
+    if (summary.latestEvent) {
+      latestEventByHost.set(summary.hostId, summary.latestEvent);
+    }
   }
 
   return (
