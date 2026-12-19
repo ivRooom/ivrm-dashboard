@@ -1,5 +1,8 @@
 import {
-  getHostMonitoringEvents,
+  getHostMonitoringGapEvents,
+  getHostMonitoringSummary,
+  type HostEventSummary,
+  type HostLatestEvent,
   type HostMonitoringEvent,
 } from "./host-monitoring-events";
 import {
@@ -196,7 +199,7 @@ function eventTransition(event: MonitoringEvent): string {
   }
 }
 
-function hostEventTransition(event: HostMonitoringEvent): string {
+function hostEventTransition(event: HostLatestEvent): string {
   switch (event.eventType) {
     case "host_reboot_detected":
       return "OS Uptime低下を検知";
@@ -211,26 +214,6 @@ function eventByEntity(events: MonitoringEvent[]): Map<string, MonitoringEvent[]
   const grouped = new Map<string, MonitoringEvent[]>();
   for (const event of events) {
     const key = entityKey(event.hostId, event.containerName);
-    const current = grouped.get(key) ?? [];
-    current.push(event);
-    grouped.set(key, current);
-  }
-  for (const current of grouped.values()) {
-    current.sort(
-      (left, right) =>
-        Date.parse(left.occurredAt) - Date.parse(right.occurredAt) ||
-        left.id - right.id,
-    );
-  }
-  return grouped;
-}
-
-function hostEventsByEntity(
-  events: HostMonitoringEvent[],
-): Map<string, HostMonitoringEvent[]> {
-  const grouped = new Map<string, HostMonitoringEvent[]>();
-  for (const event of events) {
-    const key = entityKey(event.hostId);
     const current = grouped.get(key) ?? [];
     current.push(event);
     grouped.set(key, current);
@@ -465,7 +448,7 @@ function deriveActiveContainerIncidents(
 
 function deriveActiveHostIncidents(
   snapshot: MonitoringSnapshot,
-  groupedEvents: Map<string, HostMonitoringEvent[]>,
+  hostSummaries: Map<string, HostEventSummary>,
   range: IncidentRange,
 ): ActiveIncident[] {
   const active: ActiveIncident[] = [];
@@ -473,8 +456,10 @@ function deriveActiveHostIncidents(
   for (const host of snapshot.hosts) {
     if (host.status !== "stale" && host.status !== "offline") continue;
 
-    const events = groupedEvents.get(entityKey(host.id)) ?? [];
-    const latestEvent = events.at(-1) ?? null;
+    // Issue #274: 従来は30日分の全行から最新イベントと件数を導出していたが、
+    // 集計 RPC の最新イベント・総件数で同一の結果になる。
+    const summary = hostSummaries.get(entityKey(host.id));
+    const latestEvent = summary?.latestEvent ?? null;
     active.push({
       id: `active-host:${host.id}`,
       entityType: "host",
@@ -489,7 +474,7 @@ function deriveActiveHostIncidents(
       startReason: "Heartbeat停止中の開始時刻は復旧後まで確定しません",
       latestTransitionAt: latestEvent?.occurredAt ?? null,
       latestTransition: latestEvent ? hostEventTransition(latestEvent) : null,
-      relatedEventCount: events.length,
+      relatedEventCount: summary?.eventCount ?? 0,
       exactStart: false,
       detailHref: hostDetailHref(host.serverId, range),
       eventsHref: hostDetailHref(host.serverId, range),
@@ -655,10 +640,23 @@ export async function getIncidentCenterSnapshot(
     Date.parse(snapshot.generatedAt) - INCIDENT_CONTEXT_HOURS * 3_600_000,
   ).toISOString();
 
-  const [containerEvents, containerContext, hostEvents] = await Promise.all([
+  // Issue #274: Host監視イベントの30日分全件取得をやめ、ホスト別集計
+  // (30日分＋表示 range 分) と gap 専用 RPC に切り替えた。導出ロジックと
+  // 表示は従来どおり (復旧済み gap は gap 行だけから導出できる)。
+  const [
+    containerEvents,
+    containerContext,
+    hostSummary30d,
+    hostSummaryForRange,
+    hostGapEvents,
+  ] = await Promise.all([
     getMonitoringEvents({ range: "30d" }),
     getMonitoringIncidentContext(contextBoundary),
-    getHostMonitoringEvents("30d"),
+    getHostMonitoringSummary("30d"),
+    range === "30d"
+      ? Promise.resolve<HostEventSummary[] | null>(null)
+      : getHostMonitoringSummary(range),
+    getHostMonitoringGapEvents("30d"),
   ]);
   const incidentContainerEvents = mergeUniqueEvents(
     containerContext,
@@ -669,10 +667,12 @@ export async function getIncidentCenterSnapshot(
     Date.parse(snapshot.generatedAt) -
     INCIDENT_RANGE_CONFIG[range].hours * 3_600_000;
   const groupedContainerEvents = eventByEntity(incidentContainerEvents);
-  const groupedHostEvents = hostEventsByEntity(hostEvents);
+  const hostSummaries = new Map(
+    hostSummary30d.map((summary) => [entityKey(summary.hostId), summary]),
+  );
 
   const active = [
-    ...deriveActiveHostIncidents(snapshot, groupedHostEvents, range),
+    ...deriveActiveHostIncidents(snapshot, hostSummaries, range),
     ...deriveActiveContainerIncidents(
       snapshot,
       groupedContainerEvents,
@@ -696,7 +696,7 @@ export async function getIncidentCenterSnapshot(
       rangeStart,
       range,
     ),
-    ...deriveRecoveredHostGaps(hostEvents, rangeStart, range),
+    ...deriveRecoveredHostGaps(hostGapEvents, rangeStart, range),
   ].sort(
     (left, right) => Date.parse(right.recoveredAt) - Date.parse(left.recoveredAt),
   );
@@ -704,15 +704,15 @@ export async function getIncidentCenterSnapshot(
   const containerEventsInRange = containerEvents.filter(
     (event) => Date.parse(event.occurredAt) >= rangeStart,
   );
-  const hostEventsInRange = hostEvents.filter(
-    (event) => Date.parse(event.occurredAt) >= rangeStart,
-  );
   const criticalEventCount = containerEventsInRange.filter(
     (event) => event.severity === "critical",
   ).length;
+  const hostWarningEventCount = (
+    hostSummaryForRange ?? hostSummary30d
+  ).reduce((total, summary) => total + summary.warningCount, 0);
   const warningEventCount =
     containerEventsInRange.filter((event) => event.severity === "warning").length +
-    hostEventsInRange.filter((event) => event.severity === "warning").length;
+    hostWarningEventCount;
   const recoveryDurations = recovered.map(
     (incident) => incident.durationSeconds,
   );

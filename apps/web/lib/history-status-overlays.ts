@@ -3,7 +3,7 @@ import {
   type HistoryRange,
 } from "./history";
 import {
-  getHostMonitoringEvents,
+  getHostMonitoringGapEvents,
   type HostMonitoringEvent,
 } from "./host-monitoring-events";
 import {
@@ -683,10 +683,12 @@ export async function getHistoryStatusOverlays(
   }
 
   const eventRange = contextRange(range);
-  const [containerEvents, containerContext, hostEvents] = await Promise.all([
+  // Issue #274: Host側で使うのは heartbeat_gap_detected だけなので、
+  // 種別を絞った RPC に切り替えた (帯域の導出結果は同一)。
+  const [containerEvents, containerContext, hostGapEvents] = await Promise.all([
     getMonitoringEvents({ range: eventRange }),
     getMonitoringIncidentContext(new Date(rangeStartMs).toISOString()),
-    getHostMonitoringEvents(eventRange),
+    getHostMonitoringGapEvents(eventRange),
   ]);
   const incidentContainerEvents = mergeUniqueContainerEvents(
     containerContext,
@@ -696,7 +698,7 @@ export async function getHistoryStatusOverlays(
   return {
     generatedAt: snapshot.generatedAt,
     hostRegions: mergeRegions([
-      ...hostGapRegions(hostEvents, rangeStartMs, rangeEndMs),
+      ...hostGapRegions(hostGapEvents, rangeStartMs, rangeEndMs),
       ...activeHostRegions(
         snapshot.hosts,
         snapshot.generatedAt,
