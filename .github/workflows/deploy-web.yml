@@ -96,6 +96,7 @@ jobs:
               "sudo mkdir -p /opt/ivrm/dashboard",
               ("echo " + ($compose|@sh) + " | base64 -d | sudo tee /opt/ivrm/dashboard/docker-compose.yml >/dev/null"),
               ("echo " + ($web|@sh) + " | base64 -d | sudo tee /opt/ivrm/dashboard/docker-compose.web.yml >/dev/null"),
+              "aws ecr get-login-password --region ap-northeast-1 | sudo -n docker login --username AWS --password-stdin 911291529944.dkr.ecr.ap-northeast-1.amazonaws.com",
               ("cd /opt/ivrm/dashboard && IVRM_DASHBOARD_WEB_IMAGE=" + ($image|@sh) + " sudo -n -E docker compose -f docker-compose.yml -f docker-compose.web.yml up -d web"),
               "sudo -n docker ps --filter name=ivrm-dashboard-web --format \"{{.Names}} {{.Status}}\""
             ]}')"
