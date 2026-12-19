@@ -1,5 +1,7 @@
 import "server-only";
 
+import { parseSupabaseUrl } from "./mc-main-operations-core";
+
 export const MC_MAIN_OPERATION_SERVER_ID = "oci-minecraft-01" as const;
 export const MC_MAIN_OPERATION_TARGET = "mc-main" as const;
 export const MC_MAIN_OPERATION_ACTIONS = [
@@ -80,18 +82,8 @@ function requireEnvironment(name: string): string {
 }
 
 function configuration(): { url: string; serviceRoleKey: string } {
-  const rawUrl = requireEnvironment("SUPABASE_URL");
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new Error("SUPABASE_URLがURLではありません");
-  }
-  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.hash) {
-    throw new Error("SUPABASE_URLは認証情報を含まないHTTPS URLで指定してください");
-  }
   return {
-    url: parsed.toString().replace(/\/$/, ""),
+    url: parseSupabaseUrl(requireEnvironment("SUPABASE_URL")),
     serviceRoleKey: requireEnvironment("SUPABASE_SERVICE_ROLE_KEY"),
   };
 }
