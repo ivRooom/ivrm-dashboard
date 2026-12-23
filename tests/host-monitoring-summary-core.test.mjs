@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  HEARTBEAT_GAP_THRESHOLD_SECONDS,
   HOST_MONITORING_CACHE_TTL_MS,
   TtlPromiseCache,
+  isRealHeartbeatGapEvent,
   parseHostEventSummaryRows,
   summarizeHostEvents,
 } from "../apps/web/lib/host-monitoring-summary-core.ts";
@@ -155,6 +157,27 @@ test("TtlPromiseCache shares within TTL and expires at the boundary", async () =
   assert.equal(cache.get("k", 1_000 + HOST_MONITORING_CACHE_TTL_MS), null);
   assert.equal(cache.get("missing", 1_000), null);
   assert.equal(await value, 1);
+});
+
+test("isRealHeartbeatGapEvent only accepts gaps over the generation threshold", () => {
+  assert.equal(HEARTBEAT_GAP_THRESHOLD_SECONDS, 150);
+  assert.equal(isRealHeartbeatGapEvent(event({ numericValue: 151 })), true);
+  assert.equal(isRealHeartbeatGapEvent(event({ numericValue: 424_612 })), true);
+  assert.equal(isRealHeartbeatGapEvent(event({ numericValue: 150 })), false);
+  assert.equal(isRealHeartbeatGapEvent(event({ numericValue: 60 })), false);
+  assert.equal(isRealHeartbeatGapEvent(event({ numericValue: null })), false);
+  assert.equal(
+    isRealHeartbeatGapEvent(
+      event({ eventType: "host_reboot_detected", numericValue: 600 }),
+    ),
+    false,
+  );
+  assert.equal(
+    isRealHeartbeatGapEvent(
+      event({ eventType: "agent_version_changed", numericValue: 600 }),
+    ),
+    false,
+  );
 });
 
 test("TtlPromiseCache deleteIfMatch only removes the same promise", async () => {

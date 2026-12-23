@@ -216,6 +216,21 @@ export function summarizeHostEvents(
   return [...byHost.values()];
 }
 
+// B (Issue #283): 生成側トリガー (capture_host_monitoring_events) が
+// heartbeat_gap_detected を記録する閾値。これを超えた gap だけが「実 gap」で、
+// get_host_monitoring_gap_events_v2 の抽出条件と一致させる。
+export const HEARTBEAT_GAP_THRESHOLD_SECONDS = 150;
+
+// 実 gap かどうか。RPC v2 未適用時のフォールバック経路 (v1 / 全件取得) は
+// 誤検出 (閾値以下) を含みうるため、呼び出し側で同じ条件に揃える。
+export function isRealHeartbeatGapEvent(event: HostEventForSummary): boolean {
+  return (
+    event.eventType === "heartbeat_gap_detected" &&
+    event.numericValue !== null &&
+    event.numericValue > HEARTBEAT_GAP_THRESHOLD_SECONDS
+  );
+}
+
 type CacheEntry<T> = {
   value: Promise<T>;
   storedAtMs: number;
