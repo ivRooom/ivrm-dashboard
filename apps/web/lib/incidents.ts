@@ -643,6 +643,9 @@ export async function getIncidentCenterSnapshot(
   // Issue #274: Host監視イベントの30日分全件取得をやめ、ホスト別集計
   // (30日分＋表示 range 分) と gap 専用 RPC に切り替えた。導出ロジックと
   // 表示は従来どおり (復旧済み gap は gap 行だけから導出できる)。
+  // Issue #283: gap の導出 (deriveRecoveredHostGaps) は表示 range の
+  // 開始時刻以降の行しか使わないため、取得も表示 range に連動させた
+  // (従来は表示によらず30日分を取得していた)。
   const [
     containerEvents,
     containerContext,
@@ -656,7 +659,7 @@ export async function getIncidentCenterSnapshot(
     range === "30d"
       ? Promise.resolve<HostEventSummary[] | null>(null)
       : getHostMonitoringSummary(range),
-    getHostMonitoringGapEvents("30d"),
+    getHostMonitoringGapEvents(range),
   ]);
   const incidentContainerEvents = mergeUniqueEvents(
     containerContext,

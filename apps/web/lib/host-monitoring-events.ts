@@ -2,6 +2,7 @@ import type { HistoryRange } from "./history";
 import {
   HOST_MONITORING_CACHE_TTL_MS,
   TtlPromiseCache,
+  isRealHeartbeatGapEvent,
   parseHostEventSummaryRows,
   summarizeHostEvents,
   type HostEventSummary,
@@ -132,7 +133,8 @@ function parseRow(row: HostMonitoringEventRow): HostMonitoringEvent | null {
 
 type EventsRpcName =
   | "get_host_monitoring_events_v2"
-  | "get_host_monitoring_gap_events_v1";
+  | "get_host_monitoring_gap_events_v1"
+  | "get_host_monitoring_gap_events_v2";
 
 // 集計 RPC が未適用の DB では PostgREST が 404 を返す。その場合だけ
 // 従来経路へフォールバックさせるための内部エラー (Issue #274 の fail-soft)。
@@ -259,18 +261,17 @@ export async function getHostMonitoringEvents(
   return promise;
 }
 
-// B3 (Issue #274): heartbeat_gap_detected だけを返す集計寄り RPC。
-// 未適用の DB では従来の全件取得から gap だけを抜き出して代替する。
-export async function getHostMonitoringGapEvents(
+// B (Issue #283): 実 gap (生成閾値 150秒超) だけを返す v2 を優先し、
+// 未適用の DB では v1 → 全件取得の順にフォールバックする。v1 以前の
+// 経路は誤検出を含みうるため、返却前に実 gap だけへ絞り、どの経路でも
+// 結果が同一になるようにする。
+async function fetchHostMonitoringGapEvents(
   range: HistoryRange,
-  serverId?: string | null,
+  safeServerId: string | null,
 ): Promise<HostMonitoringEvent[]> {
-  const safeServerId = serverId?.trim() || null;
-  requireValidServerId(safeServerId);
-
   try {
     return await fetchAllEventPages(
-      "get_host_monitoring_gap_events_v1",
+      "get_host_monitoring_gap_events_v2",
       range,
       safeServerId,
     );
@@ -278,11 +279,50 @@ export async function getHostMonitoringGapEvents(
     if (!(error instanceof RpcMissingError)) {
       throw error;
     }
-    const events = await getHostMonitoringEvents(range, safeServerId);
-    return events.filter(
-      (event) => event.eventType === "heartbeat_gap_detected",
-    );
   }
+
+  try {
+    const events = await fetchAllEventPages(
+      "get_host_monitoring_gap_events_v1",
+      range,
+      safeServerId,
+    );
+    return events.filter(isRealHeartbeatGapEvent);
+  } catch (error) {
+    if (!(error instanceof RpcMissingError)) {
+      throw error;
+    }
+  }
+
+  const events = await getHostMonitoringEvents(range, safeServerId);
+  return events.filter(isRealHeartbeatGapEvent);
+}
+
+// C (Issue #283): gap 取得にも B2 と同じ TTL 30秒キャッシュを付け、
+// AutoRefresh の重なりによる同一取得の繰り返しを抑える。失敗は保持しない。
+const hostMonitoringGapEventsCache = new TtlPromiseCache<HostMonitoringEvent[]>(
+  HOST_MONITORING_CACHE_TTL_MS,
+);
+
+export async function getHostMonitoringGapEvents(
+  range: HistoryRange,
+  serverId?: string | null,
+): Promise<HostMonitoringEvent[]> {
+  const safeServerId = serverId?.trim() || null;
+  requireValidServerId(safeServerId);
+
+  const cacheKey = `${range}:${safeServerId ?? ""}`;
+  const cached = hostMonitoringGapEventsCache.get(cacheKey, Date.now());
+  if (cached) {
+    return cached;
+  }
+
+  const promise = fetchHostMonitoringGapEvents(range, safeServerId);
+  hostMonitoringGapEventsCache.set(cacheKey, promise, Date.now());
+  promise.catch(() => {
+    hostMonitoringGapEventsCache.deleteIfMatch(cacheKey, promise);
+  });
+  return promise;
 }
 
 async function fetchHostMonitoringSummary(
