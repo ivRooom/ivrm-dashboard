@@ -41,7 +41,7 @@ jobs:
       - name: Node.jsを準備
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 24.22.2
+          node-version: 24.24.0
       - name: 依存関係をインストール
         run: pnpm install --frozen-lockfile
       - name: Node.js runtime patch floor regression
